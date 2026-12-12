@@ -10,7 +10,8 @@ commit's.
 
 A manifest that tracks the latest release is listed with the release the resolver last pinned
 (--resolved: releases.json from the `resolved` branch), so every entry clients read is pinned
-to a tag, an asset and its SHA-256. A tracking library with no pin yet is left out.
+to a tag, an asset and its SHA-256. Until the resolver has pinned one, the manifest's own fallback
+pin is listed; a tracking library with neither is left out.
 """
 
 from __future__ import annotations
@@ -64,8 +65,11 @@ def build(include_examples: bool, resolved: dict) -> dict:
             continue
         pin = resolved.get("libraries", {}).get(data.get("id"))
         if data["release"].get("track") == "latest" and not pin:
-            print(f"{rel}: tracks the latest release; left out until the resolver pins one")
-            continue
+            pin = {k: data["release"][k] for k in ("tag", "asset", "sha256", "commit", "size") if k in data["release"]}
+            if not all(k in pin for k in ("tag", "asset", "sha256")):
+                print(f"{rel}: tracks the latest release; left out until the resolver pins one")
+                continue
+            print(f"{rel}: not resolved yet; listing its fallback pin {pin['tag']}")
         libraries.append(entry(rel, data, pin))
     libraries.sort(key=lambda e: e["id"])
     return {

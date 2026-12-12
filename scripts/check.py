@@ -17,7 +17,10 @@ and its asset on GitHub, downloads the asset and checks its SHA-256 and its file
 exactly as a pinned release is (repository, release, asset size, download, file list), its
 SHA-256 and commit are recorded, and the pin is written to FILE (the `resolved` branch's
 releases.json). A release that fails leaves the last good pin in place and is written to the
-failures file. With --network, `manifests` and `pr` check a tracking library's current pin.
+failures file. A tracking manifest may also carry a fallback pin (tag, asset, sha256), listed until
+the resolver writes one. With --network, `manifests` and `pr` check a tracking library's current
+pin (the resolved one, else the fallback). A latest tag that doesn't read as a version (v1.2.3) is
+refused, so the index can never move back to an older release.
 
 Nothing from a library's repository is ever run. The asset is downloaded, hashed and its zip
 directory read; it is never unpacked. Needs Python 3.10+ and the `jsonschema` package.
@@ -51,6 +54,7 @@ SPDX = ROOT / "schema" / "spdx.json"
 MAINTAINERS = ROOT / ".github" / "maintainers.txt"
 # Repositories whose manifest may track the latest release instead of pinning one.
 TRACKING = ROOT / ".github" / "tracking.txt"
+PIN_KEYS = ("tag", "asset", "sha256", "commit", "size")
 
 # The largest asset CI downloads (GitHub's own limit for a release asset is 2 GiB).
 MAX_ASSET = 2 * 1024**3
@@ -231,6 +235,15 @@ def check_manifest(rel: str, data: dict, validator, spdx: dict, rep: Report) -> 
     if tracks(data) and isinstance(repo, str) and not may_track(repo):
         rep.error(rel, f"only repositories listed in .github/tracking.txt may track the latest release; pin a release "
                        f"(tag, asset, sha256) for {repo}")
+    if tracks(data):
+        given = [k for k in ("tag", "asset", "sha256") if k in data["release"]]
+        if given and len(given) < 3:
+            rep.error(rel, f"a fallback pin needs tag, asset and sha256 together; this one has only {', '.join(given)}")
+    fb = fallback_pin(data)
+    if fb and isinstance(data["release"].get("asset_glob"), str):
+        import fnmatch  # noqa: PLC0415
+        if not fnmatch.fnmatchcase(fb["asset"], data["release"]["asset_glob"]):
+            rep.error(rel, f"the fallback pin's asset {fb['asset']!r} does not match asset_glob {data['release']['asset_glob']!r}")
     lic = data.get("license")
     if isinstance(lic, str):
         errs, warns = check_license(lic, spdx)
@@ -273,14 +286,27 @@ def load_resolved(path: str | None) -> dict:
     return doc
 
 
+def fallback_pin(data: dict) -> dict | None:
+    """A tracking manifest's own pin (tag, asset, sha256 and maybe size, commit), listed until the resolver writes one."""
+    rel = data.get("release") or {}
+    if not tracks(data) or not all(k in rel for k in ("tag", "asset", "sha256")):
+        return None
+    return {k: rel[k] for k in PIN_KEYS if k in rel}
+
+
+def current_pin(data: dict, resolved: dict) -> dict | None:
+    """The pin clients see for a tracking manifest: the resolver's, else the manifest's fallback pin, else None."""
+    return resolved.get("libraries", {}).get(data.get("id")) or fallback_pin(data)
+
+
 def pinned(data: dict, resolved: dict) -> dict | None:
-    """The manifest as clients see it: a tracking manifest with its resolved pin in place, or None before the first pin."""
+    """The manifest as clients see it: a tracking manifest with its current pin in place, or None when it has none."""
     if not tracks(data):
         return data
-    pin = resolved.get("libraries", {}).get(data.get("id"))
+    pin = current_pin(data, resolved)
     if not pin:
         return None
-    return {**data, "release": {k: v for k, v in pin.items() if k in ("tag", "asset", "sha256", "commit", "size")}}
+    return {**data, "release": {k: v for k, v in pin.items() if k in PIN_KEYS}}
 
 
 def check_unique(manifests: dict[str, dict], rep: Report) -> None:
@@ -424,12 +450,19 @@ def check_release(rel: str, data: dict, rep: Report, token: str | None, workdir:
         return
     if "size" in release and asset.get("size") != release["size"]:
         rep.error(rel, f"asset size is {asset.get('size')} bytes, the manifest says {release['size']}")
+    url = asset.get("browser_download_url", "")
+    if not url.lower().startswith(f"https://github.com/{repo.lower()}/releases/download/"):
+        rep.error(rel, f"asset {release['asset']} downloads from {url!r}, not from {repo}'s releases")
+        return
     dest = workdir / "asset.zip"
     try:
-        digest, size = download_and_hash(asset["browser_download_url"], MAX_ASSET, dest)
+        digest, size = download_and_hash(url, MAX_ASSET, dest)
     except (urllib.error.URLError, ValueError, OSError) as e:
         rep.error(rel, f"downloading {release['asset']} failed: {e}")
         return
+    gh_digest = asset.get("digest") or ""
+    if gh_digest.startswith("sha256:") and gh_digest[7:].lower() != digest:
+        rep.error(rel, f"asset SHA-256 is {digest}, but GitHub reports {gh_digest[7:]} for it")
     if fill:
         release["sha256"], release["size"] = digest, size
         rep.ok(f"{rel}: {repo}@{tag}/{release['asset']} has SHA-256 {digest} ({size} bytes)")
@@ -541,7 +574,7 @@ def network_check(rel: str, data: dict, rep: Report, token: str | None, resolved
     """The release checks for a pinned manifest, or for a tracking manifest's current pin."""
     pin = pinned(data, resolved)
     if pin is None:
-        rep.ok(f"{rel}: tracks the latest release; not resolved yet")
+        rep.ok(f"{rel}: tracks the latest release; not resolved yet and no fallback pin")
         return
     with tempfile.TemporaryDirectory() as d:
         check_release(rel, pin, rep, token, Path(d))
@@ -562,8 +595,14 @@ def resolve_one(rel: str, data: dict, current: dict | None, token: str | None, f
     tag = latest.get("tag_name", "")
     if current and current.get("tag") == tag and not force:
         return None, [], f"{rel}: still {tag}"
-    if current and vtuple(tag) and vtuple(current.get("tag", "")) and vtuple(tag) < vtuple(current["tag"]):
-        return None, [f"{repo}'s latest release {tag} is older than the listed {current['tag']}; the index never moves back"], ""
+    if current:
+        new_v, old_v = vtuple(tag), vtuple(current.get("tag", ""))
+        if not new_v or not old_v:
+            bad = tag if not new_v else current.get("tag", "")
+            return None, [f"{repo}'s tag {bad!r} is not a version like v1.2.3, so the resolver cannot tell whether {tag} "
+                          f"is newer than the listed {current.get('tag')}; the index keeps its pin"], ""
+        if new_v < old_v:
+            return None, [f"{repo}'s latest release {tag} is older than the listed {current['tag']}; the index never moves back"], ""
     names = [a.get("name", "") for a in latest.get("assets", []) if fnmatch.fnmatchcase(a.get("name", ""), glob)]
     if len(names) != 1:
         return None, [f"release {tag} of {repo} has {len(names)} assets matching {glob!r} (needs exactly one): {names}"], ""
@@ -594,14 +633,17 @@ def cmd_resolve(args, rep: Report) -> None:
         if not check_manifest(rel, data, validator, spdx, rep):
             continue
         lid = data["id"]
-        pin, errors, note = resolve_one(rel, data, resolved["libraries"].get(lid), token, args.force)
+        # Until the resolver has written its own pin, a fallback pin is checked again and written, so
+        # the resolved branch takes over from the manifest even when there is no newer release.
+        first = lid not in resolved["libraries"]
+        pin, errors, note = resolve_one(rel, data, current_pin(data, resolved), token, args.force or first)
         if pin:
             resolved["libraries"][lid] = pin
         if note:
             rep.ok(note)
         if errors:
             failures.append({"id": lid, "repo": data["repo"], "manifest": rel, "errors": errors,
-                             "kept": (resolved["libraries"].get(lid) or {}).get("tag")})
+                             "kept": (current_pin(data, resolved) or {}).get("tag")})
             for e in errors:
                 rep.warn(rel, f"not listed, kept {failures[-1]['kept'] or 'nothing'}: {e}")
     # Drop pins of libraries that no longer track (or are gone), so the file never lists more than the manifests do.

@@ -57,9 +57,11 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -I scripts/check.py manifests $NETWORK --resolved "$RUNNER_TEMP/releases.json"
 
       - name: Build index.json
+        env:
+          RESOLVED_COMMIT: ${{ steps.resolved.outputs.commit }}
         run: |
           "$RUNNER_TEMP/venv/bin/python" -I scripts/build_index.py --out site --include-examples \
-            --resolved "$RUNNER_TEMP/releases.json" --resolved-commit "${{ steps.resolved.outputs.commit }}"
+            --resolved "$RUNNER_TEMP/releases.json" --resolved-commit "$RESOLVED_COMMIT"
           mkdir -p site/schema && cp schema/library.schema.json site/schema/library.schema.json
           cat > site/index.html <<'HTML'
           <!doctype html><meta charset="utf-8"><title>SolidCraft parts index</title>
