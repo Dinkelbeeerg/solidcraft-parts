@@ -39,6 +39,7 @@ digits and hyphens.
 | `release.tag` | yes | The tag of a published release in `repo`. |
 | `release.track` | tracking only | `"latest"`, in place of `tag`, `asset` and `sha256`: see [Tracking the latest release](#tracking-the-latest-release). |
 | `release.asset_glob` | tracking only | Which asset of the latest release is the library, such as `part-generators-*.zip`: exactly one asset must match. |
+| `release.tag`, `asset`, `sha256` (tracking) | no | A fallback pin, all three together (`size` and `commit` optional): listed until the resolver has written a pin, checked like any pinned release. |
 | `release.asset` | yes | The `.zip` attached to that release. |
 | `release.sha256` | yes | The asset's SHA-256, lower-case hex. Clients refuse a download that doesn't match it. |
 | `release.commit` | no | The full commit SHA the tag points to. When given, CI checks the tag hasn't moved. |
@@ -65,8 +66,8 @@ default, and the only choice for most libraries.
 
 ## Tracking the latest release
 
-A repository listed in [.github/tracking.txt](../.github/tracking.txt) (maintainers choose it,
-starting with the tangency-labs organisation) may track its latest release instead of pinning
+A repository listed in [.github/tracking.txt](../.github/tracking.txt) (maintainers choose it, by
+name, and only repositories of the tangency-labs organisation) may track its latest release instead of pinning
 one, so each new release is listed without a pull request:
 
 ```json
@@ -78,7 +79,8 @@ every hour, on a `repository_dispatch` of type `library-released`, and after a m
 For each tracking library it:
 
 1. takes the repository's newest published release that is not a pre-release (never an older
-   one than is listed);
+   one than is listed; a tag that doesn't read as a version such as `v1.2.3` is refused, since
+   the resolver could not tell);
 2. picks the one asset matching `asset_glob` (and, with `artwork_glob`, the one card picture
    matching it);
 3. runs the same checks a pinned release gets in `scripts/check.py`: a public repository owned by
@@ -93,8 +95,12 @@ For each tracking library it:
 
 A release that fails any check is not listed: the last good pin stays and the workflow opens an
 issue. The daily index run downloads every pinned asset again, tracking or not, so an asset that
-changes after it was pinned shows up as a failed check. A tracking library is left out of the
-index until its first release passes.
+changes after it was pinned shows up as a failed check.
+
+Until the resolver has written its first pin, the index lists the manifest's own fallback pin
+(`tag`, `asset` and `sha256` next to `track`), checked like any pinned release, so a library that
+switches to tracking never drops out of the index. A tracking library with neither is left out
+until its first release passes.
 
 So tracking keeps the guarantee that matters to clients (what they download is what the index
 checked, byte for byte), and trades only the review of each new version, which is why it is
@@ -112,7 +118,8 @@ the same release as the library's zip, and it is pinned the same way:
 }
 ```
 
-- `asset`, `sha256`, `width` and `height` are required; `size` is optional.
+- `asset`, `sha256`, `size`, `width` and `height` are all required (SolidCraft checks the
+  downloaded length against `size`).
 - PNG only, at most 256 KiB (262144 bytes), 64 to 1024 pixels a side. About 2:1 suits the card
   (512x256); clients scale it to fit and never crop.
 - CI downloads it, checks its SHA-256 and size, and reads the width and height from the PNG
@@ -120,8 +127,10 @@ the same release as the library's zip, and it is pinned the same way:
 - Your own picture of your own parts: no logos, photos or artwork you may not publish.
 
 A tracking manifest names it with `artwork_glob` instead (`"artwork_glob":
-"part-generators-card-*.png"`), and the resolver pins it with each release. A release whose
-picture fails a check is not listed, like any other failed check.
+"part-generators-card-*.png"`), and the resolver pins it with each release. A release with no
+matching picture is still listed, without one (the resolver logs a warning), since a missing card
+must not hold back parts. A release with more than one matching picture, or whose picture fails a
+check, is not listed, like any other failed check.
 
 `index.json` carries it as a top-level `artwork` with a `url`; see
 [index-format.md](index-format.md).

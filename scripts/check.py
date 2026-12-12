@@ -17,7 +17,10 @@ and its asset on GitHub, downloads the asset and checks its SHA-256 and its file
 exactly as a pinned release is (repository, release, asset size, download, file list), its
 SHA-256 and commit are recorded, and the pin is written to FILE (the `resolved` branch's
 releases.json). A release that fails leaves the last good pin in place and is written to the
-failures file. With --network, `manifests` and `pr` check a tracking library's current pin.
+failures file. A tracking manifest may also carry a fallback pin (tag, asset, sha256), listed until
+the resolver writes one. With --network, `manifests` and `pr` check a tracking library's current
+pin (the resolved one, else the fallback). A latest tag that doesn't read as a version (v1.2.3) is
+refused, so the index can never move back to an older release.
 
 Nothing from a library's repository is ever run. The asset is downloaded, hashed and its zip
 directory read; it is never unpacked. A card picture (release.artwork) is downloaded, hashed and
@@ -236,6 +239,15 @@ def check_manifest(rel: str, data: dict, validator, spdx: dict, rep: Report) -> 
     if tracks(data) and isinstance(repo, str) and not may_track(repo):
         rep.error(rel, f"only repositories listed in .github/tracking.txt may track the latest release; pin a release "
                        f"(tag, asset, sha256) for {repo}")
+    if tracks(data):
+        given = [k for k in ("tag", "asset", "sha256") if k in data["release"]]
+        if given and len(given) < 3:
+            rep.error(rel, f"a fallback pin needs tag, asset and sha256 together; this one has only {', '.join(given)}")
+    fb = fallback_pin(data)
+    if fb and isinstance(data["release"].get("asset_glob"), str):
+        import fnmatch  # noqa: PLC0415
+        if not fnmatch.fnmatchcase(fb["asset"], data["release"]["asset_glob"]):
+            rep.error(rel, f"the fallback pin's asset {fb['asset']!r} does not match asset_glob {data['release']['asset_glob']!r}")
     lic = data.get("license")
     if isinstance(lic, str):
         errs, warns = check_license(lic, spdx)
@@ -281,11 +293,24 @@ def load_resolved(path: str | None) -> dict:
 PIN_KEYS = ("tag", "asset", "sha256", "commit", "size", "artwork")
 
 
+def fallback_pin(data: dict) -> dict | None:
+    """A tracking manifest's own pin (tag, asset, sha256 and maybe size, commit), listed until the resolver writes one."""
+    rel = data.get("release") or {}
+    if not tracks(data) or not all(k in rel for k in ("tag", "asset", "sha256")):
+        return None
+    return {k: rel[k] for k in PIN_KEYS if k in rel}
+
+
+def current_pin(data: dict, resolved: dict) -> dict | None:
+    """The pin clients see for a tracking manifest: the resolver's, else the manifest's fallback pin, else None."""
+    return resolved.get("libraries", {}).get(data.get("id")) or fallback_pin(data)
+
+
 def pinned(data: dict, resolved: dict) -> dict | None:
-    """The manifest as clients see it: a tracking manifest with its resolved pin in place, or None before the first pin."""
+    """The manifest as clients see it: a tracking manifest with its current pin in place, or None when it has none."""
     if not tracks(data):
         return data
-    pin = resolved.get("libraries", {}).get(data.get("id"))
+    pin = current_pin(data, resolved)
     if not pin:
         return None
     return {**data, "release": {k: v for k, v in pin.items() if k in PIN_KEYS}}
@@ -322,6 +347,15 @@ def _q(s: str) -> str:
     return urllib.parse.quote(s, safe="")
 
 
+def human_size(n: int) -> str:
+    """A byte limit as people read it: MiB from 1 MiB up, else KiB, else bytes (never "0 MiB")."""
+    if n >= 1024**2:
+        return f"{n / 1024**2:g} MiB"
+    if n >= 1024:
+        return f"{n / 1024:g} KiB"
+    return f"{n} bytes"
+
+
 def download_and_hash(url: str, limit: int, dest: Path) -> tuple[str, int]:
     """Stream `url` to `dest` (no token sent), returning its SHA-256 and size."""
     req = urllib.request.Request(url, headers={"User-Agent": "solidcraft-parts-check", "Accept": "application/octet-stream"})
@@ -334,7 +368,7 @@ def download_and_hash(url: str, limit: int, dest: Path) -> tuple[str, int]:
                 break
             size += len(chunk)
             if size > limit:
-                raise ValueError(f"the asset is larger than {limit // 1024**2} MiB")
+                raise ValueError(f"the asset is larger than {human_size(limit)}")
             h.update(chunk)
             f.write(chunk)
     return h.hexdigest(), size
@@ -346,6 +380,8 @@ def png_size(path: Path) -> tuple[int, int]:
         head = f.read(24)
     if len(head) < 24 or head[:8] != PNG_SIGNATURE or head[12:16] != b"IHDR":
         raise ValueError("it is not a PNG file")
+    if int.from_bytes(head[8:12], "big") != 13:
+        raise ValueError("its PNG header (IHDR) is not 13 bytes long")
     return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
 
 
@@ -362,7 +398,7 @@ def check_artwork(rel: str, repo: str, tag: str, assets: list, art: dict, rep: R
         rep.error(rel, f"artwork {name} is not fully uploaded")
         return
     if asset.get("size", 0) > MAX_ARTWORK:
-        rep.error(rel, f"artwork {name} is {asset.get('size')} bytes; at most {MAX_ARTWORK} are allowed")
+        rep.error(rel, f"artwork {name} is {asset.get('size')} bytes; at most {MAX_ARTWORK} ({human_size(MAX_ARTWORK)}) are allowed")
         return
     dest = workdir / "artwork.png"
     try:
@@ -476,16 +512,23 @@ def check_release(rel: str, data: dict, rep: Report, token: str | None, workdir:
         rep.error(rel, f"asset {release['asset']} is not fully uploaded")
         return
     if asset.get("size", 0) > MAX_ASSET:
-        rep.error(rel, f"asset {release['asset']} is larger than {MAX_ASSET // 1024**2} MiB")
+        rep.error(rel, f"asset {release['asset']} is larger than {human_size(MAX_ASSET)}")
         return
     if "size" in release and asset.get("size") != release["size"]:
         rep.error(rel, f"asset size is {asset.get('size')} bytes, the manifest says {release['size']}")
+    url = asset.get("browser_download_url", "")
+    if not url.lower().startswith(f"https://github.com/{repo.lower()}/releases/download/"):
+        rep.error(rel, f"asset {release['asset']} downloads from {url!r}, not from {repo}'s releases")
+        return
     dest = workdir / "asset.zip"
     try:
-        digest, size = download_and_hash(asset["browser_download_url"], MAX_ASSET, dest)
+        digest, size = download_and_hash(url, MAX_ASSET, dest)
     except (urllib.error.URLError, ValueError, OSError) as e:
         rep.error(rel, f"downloading {release['asset']} failed: {e}")
         return
+    gh_digest = asset.get("digest") or ""
+    if gh_digest.startswith("sha256:") and gh_digest[7:].lower() != digest:
+        rep.error(rel, f"asset SHA-256 is {digest}, but GitHub reports {gh_digest[7:]} for it")
     if fill:
         release["sha256"], release["size"] = digest, size
         rep.ok(f"{rel}: {repo}@{tag}/{release['asset']} has SHA-256 {digest} ({size} bytes)")
@@ -599,7 +642,7 @@ def network_check(rel: str, data: dict, rep: Report, token: str | None, resolved
     """The release checks for a pinned manifest, or for a tracking manifest's current pin."""
     pin = pinned(data, resolved)
     if pin is None:
-        rep.ok(f"{rel}: tracks the latest release; not resolved yet")
+        rep.ok(f"{rel}: tracks the latest release; not resolved yet and no fallback pin")
         return
     with tempfile.TemporaryDirectory() as d:
         check_release(rel, pin, rep, token, Path(d))
@@ -610,30 +653,45 @@ def vtuple(tag: str) -> tuple:
     return tuple(int(x) for x in m.group(1).split(".")) if m else ()
 
 
-def resolve_one(rel: str, data: dict, current: dict | None, token: str | None, force: bool) -> tuple[dict | None, list[str], str]:
-    """(new pin or None, error messages, note) for one tracking manifest."""
+def resolve_one(rel: str, data: dict, current: dict | None, token: str | None,
+                force: bool) -> tuple[dict | None, list[str], str, list[str]]:
+    """(new pin or None, error messages, note, warnings) for one tracking manifest."""
     import fnmatch  # noqa: PLC0415
     repo, glob = data["repo"], data["release"]["asset_glob"]
     status, latest = _get(f"https://api.github.com/repos/{repo}/releases/latest", token)
     if status != 200 or not latest:
-        return None, [f"{repo} has no published release (GitHub's latest release: HTTP {status})"], ""
+        return None, [f"{repo} has no published release (GitHub's latest release: HTTP {status})"], "", []
     tag = latest.get("tag_name", "")
     art_glob = data["release"].get("artwork_glob")
     art_now = (current or {}).get("artwork", {}).get("asset")
-    art_same = (not art_glob and not art_now) or (art_glob and art_now and fnmatch.fnmatchcase(art_now, art_glob))
+    arts = [a.get("name", "") for a in latest.get("assets", []) if art_glob and fnmatch.fnmatchcase(a.get("name", ""), art_glob)]
+    # Unchanged: the same picture as pinned, or still no picture to pin.
+    art_same = (not art_glob and not art_now) or (art_glob and art_now and fnmatch.fnmatchcase(art_now, art_glob)) \
+        or (art_glob and not art_now and not arts)
     if current and current.get("tag") == tag and art_same and not force:
-        return None, [], f"{rel}: still {tag}"
-    if current and vtuple(tag) and vtuple(current.get("tag", "")) and vtuple(tag) < vtuple(current["tag"]):
-        return None, [f"{repo}'s latest release {tag} is older than the listed {current['tag']}; the index never moves back"], ""
+        return None, [], f"{rel}: still {tag}", []
+    if current:
+        new_v, old_v = vtuple(tag), vtuple(current.get("tag", ""))
+        if not new_v or not old_v:
+            bad = tag if not new_v else current.get("tag", "")
+            return None, [f"{repo}'s tag {bad!r} is not a version like v1.2.3, so the resolver cannot tell whether {tag} "
+                          f"is newer than the listed {current.get('tag')}; the index keeps its pin"], "", []
+        if new_v < old_v:
+            return None, [f"{repo}'s latest release {tag} is older than the listed {current['tag']}; the index never moves back"], "", []
     names = [a.get("name", "") for a in latest.get("assets", []) if fnmatch.fnmatchcase(a.get("name", ""), glob)]
     if len(names) != 1:
-        return None, [f"release {tag} of {repo} has {len(names)} assets matching {glob!r} (needs exactly one): {names}"], ""
+        return None, [f"release {tag} of {repo} has {len(names)} assets matching {glob!r} (needs exactly one): {names}"], "", []
     cand = {**data, "release": {"tag": tag, "asset": names[0]}}
+    warnings = []
     if art_glob:
-        arts = [a.get("name", "") for a in latest.get("assets", []) if fnmatch.fnmatchcase(a.get("name", ""), art_glob)]
-        if len(arts) != 1:
-            return None, [f"release {tag} of {repo} has {len(arts)} assets matching {art_glob!r} (needs exactly one): {arts}"], ""
-        cand["release"]["artwork"] = {"asset": arts[0]}
+        # A missing card picture never holds back the parts: the zip is pinned without one. Two
+        # candidates, or a picture that fails its checks, still hold the release back.
+        if len(arts) > 1:
+            return None, [f"release {tag} of {repo} has {len(arts)} assets matching {art_glob!r} (needs at most one): {arts}"], "", []
+        if arts:
+            cand["release"]["artwork"] = {"asset": arts[0]}
+        else:
+            warnings.append(f"release {tag} of {repo} has no asset matching {art_glob!r}; pinned without a card picture")
     sub = Report()
     with tempfile.TemporaryDirectory() as d:
         check_release(rel, cand, sub, token, Path(d), fill=True)
@@ -642,10 +700,10 @@ def resolve_one(rel: str, data: dict, current: dict | None, token: str | None, f
         check_manifest(rel, cand, load_validator(), _spdx(), sub)
     errors = [ln for ln in sub.lines if ln.startswith("- **error**")]
     if errors:
-        return None, errors, ""
+        return None, errors, "", []
     pin = {k: cand["release"][k] for k in PIN_KEYS if k in cand["release"]}
     pin["published_at"] = latest.get("published_at")
-    return pin, [], f"{rel}: {current.get('tag') if current else 'nothing'} -> {tag}"
+    return pin, [], f"{rel}: {current.get('tag') if current else 'nothing'} -> {tag}", warnings
 
 
 def cmd_resolve(args, rep: Report) -> None:
@@ -660,14 +718,19 @@ def cmd_resolve(args, rep: Report) -> None:
         if not check_manifest(rel, data, validator, spdx, rep):
             continue
         lid = data["id"]
-        pin, errors, note = resolve_one(rel, data, resolved["libraries"].get(lid), token, args.force)
+        # Until the resolver has written its own pin, a fallback pin is checked again and written, so
+        # the resolved branch takes over from the manifest even when there is no newer release.
+        first = lid not in resolved["libraries"]
+        pin, errors, note, warnings = resolve_one(rel, data, current_pin(data, resolved), token, args.force or first)
+        for w in warnings:
+            rep.warn(rel, w)
         if pin:
             resolved["libraries"][lid] = pin
         if note:
             rep.ok(note)
         if errors:
             failures.append({"id": lid, "repo": data["repo"], "manifest": rel, "errors": errors,
-                             "kept": (resolved["libraries"].get(lid) or {}).get("tag")})
+                             "kept": (current_pin(data, resolved) or {}).get("tag")})
             for e in errors:
                 rep.warn(rel, f"not listed, kept {failures[-1]['kept'] or 'nothing'}: {e}")
     # Drop pins of libraries that no longer track (or are gone), so the file never lists more than the manifests do.
